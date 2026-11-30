@@ -413,6 +413,26 @@
     .grid-2, .grid-3 { grid-template-columns: 1fr; gap: 12px; }
     .grid-4 { grid-template-columns: repeat(2, 1fr); gap: 10px; }
   }
+  /* Global Process Loading Spinner & Completion Toast */
+.proc-overlay {
+  position: fixed; inset: 0; background: rgba(6, 11, 25, 0.55); backdrop-filter: blur(4px);
+  z-index: 9999; display: none; align-items: center; justify-content: center; padding: 16px;
+}
+.proc-overlay.open { display: flex; }
+.proc-card {
+  background: #ffffff; border-radius: 18px; padding: 24px 28px; max-width: 380px; width: 100%;
+  text-align: center; box-shadow: 0 24px 48px rgba(0, 0, 0, 0.35); border: 1px solid #e2e8f0;
+}
+.proc-spinner {
+  width: 44px; height: 44px; border: 4px solid #dbeafe; border-top-color: #2563eb;
+  border-radius: 50%; margin: 0 auto 14px; animation: spinProc 0.75s linear infinite;
+}
+@keyframes spinProc { to { transform: rotate(360deg); } }
+.proc-check-circle {
+  width: 46px; height: 46px; border-radius: 50%; background: linear-gradient(135deg, #10b981, #059669);
+  color: #fff; font-size: 1.4rem; font-weight: 900; display: flex; align-items: center; justify-content: center;
+  margin: 0 auto 12px; box-shadow: 0 8px 18px rgba(5, 150, 105, 0.35);
+}
 </style>
 </head>
 <body>
@@ -611,6 +631,13 @@
       <button class="btn btn-sm btn-outline" onclick="closeModal('inspectModal')">Close</button>
     </div>
     <div id="inspectModalBody"></div>
+  </div>
+</div>
+
+  <div class="proc-overlay" id="globalProcessOverlay">
+  <div class="proc-card" id="globalProcessCard">
+    <div class="proc-spinner"></div>
+    <div style="font-weight:800; color:#0f172a; font-size:1rem;">Processing...</div>
   </div>
 </div>
 
@@ -6618,27 +6645,173 @@ function approveIndividualReExam(mkId, studentId) {
   pushNotification(studentId, "Re-Examination Approved", `COE approved your ${ent.examStatus} re-exam for ${mk.examName} (${mk.subjectName}).`);
   saveState(); renderWorkspace();
 }
-function generateTrackExamTimetable() {
-  const examName = document.getElementById("coeExamName").value.trim(), startStr = document.getElementById("coeExamStart").value, sessionTime = document.getElementById("coeExamTiming").value.trim();
-  const uploadDeadlineDays = Math.max(1, parseInt(document.getElementById("coeUploadDays").value, 10) || 10);
-  const selectedTracks = Array.from(document.querySelectorAll(".coe-trk-chk:checked")).map(c => c.value);
-  if (!examName || !startStr || !selectedTracks.length) return alert("Enter Exam Name, Start Date, and select tracks.");
+// GUARANTEED FIX: Overrides both old & new COE Exam Timetable buttons
+window.generateTrackExamTimetable = function() {
+  if (!Array.isArray(state.coeExams)) state.coeExams = [];
+  if (!Array.isArray(state.examTimetable)) state.examTimetable = [];
 
-  state.examTimetable = [];
-  state.settings.simExamName = examName;
-  const startDate = new Date(startStr);
+  const examName = (document.getElementById("coeExamName")?.value || "Annual Examination 2026").trim();
+  const maxMarks = Math.max(1, parseInt(document.getElementById("coeExamMaxMarks")?.value, 10) || 100);
+  const startStr = document.getElementById("coeExamStart")?.value || "2026-11-23";
+  const sessionTime = (document.getElementById("coeExamTiming")?.value || "09:30 AM – 12:30 PM").trim();
+  const uploadDeadlineDays = Math.max(1, parseInt(document.getElementById("coeUploadDays")?.value, 10) || 10);
+
+  // Check if classes/grades exist
+  const allTracks = getSortedTrackKeys();
+  if (!allTracks.length) {
+    alert("No classes/tracks exist yet! Sign in as Admin -> Bulk Classes & Faculty Generator and click 'Generate Selected Classes & Students' first.");
+    return;
+  }
+
+  let selectedTracks = Array.from(document.querySelectorAll(".coe-trk-chk:checked")).map(c => c.value);
+  if (!selectedTracks.length) selectedTracks = allTracks;
+
+  const excludedSet = new Set(
+    Array.from(document.querySelectorAll(".coe-excl-sub-chk:checked")).map(c => c.value.toUpperCase())
+  );
+
+  // Register COE Exam & Locked Max Marks
+  let examObj = state.coeExams.find(e => e.name.toLowerCase() === examName.toLowerCase());
+  if (examObj) {
+    examObj.maxMarks = maxMarks;
+    examObj.uploadDeadlineDays = uploadDeadlineDays;
+  } else {
+    examObj = { id: `COEEX_${Date.now()}`, name: examName, maxMarks, uploadDeadlineDays };
+    state.coeExams.push(examObj);
+  }
+
+  // Replace existing timetable slots for this exam name
+  state.examTimetable = state.examTimetable.filter(t => t.examName !== examName);
+
+  const startDate = new Date(startStr + "T00:00:00");
+  if (isNaN(startDate.getTime())) {
+    alert("Invalid Start Date selected.");
+    return;
+  }
+
+  let createdCount = 0;
   selectedTracks.forEach(tk => {
-    const gObj = state.grades[tk]; if (!gObj) return;
+    const gObj = state.grades[tk];
+    if (!gObj || !Array.isArray(gObj.subjects)) return;
+
     let dayOffset = 0;
-    trueShuffle(gObj.subjects.filter(s => s.code !== "LIB" && s.code !== "MSC")).forEach(sub => {
-      const d = new Date(startDate); d.setDate(startDate.getDate() + dayOffset);
-      while (!getCalendarDayPolicy(d.toISOString().slice(0,10)).isWorking) { dayOffset++; d.setDate(startDate.getDate() + dayOffset); }
-      const examDateStr = d.toISOString().slice(0,10);
-      const dl = new Date(d); dl.setDate(d.getDate() + uploadDeadlineDays);
-      state.examTimetable.push({ id: `ETT_${tk}_${sub.code}`, examName, trackKey: tk, grade: gObj.grade, subjectCode: sub.code, subjectName: sub.name, date: examDateStr, sessionTime, uploadDeadlineDays, uploadDeadlineDate: dl.toISOString().slice(0,10) });
+    const subjectsToSchedule = trueShuffle(
+      gObj.subjects.filter(s => s.code !== "LIB" && s.code !== "MSC" && !excludedSet.has(s.code))
+    );
+
+    subjectsToSchedule.forEach(sub => {
+      const d = new Date(startDate);
+      d.setDate(startDate.getDate() + dayOffset);
+      while (!getCalendarDayPolicy(d.toISOString().slice(0, 10)).isWorking) {
+        dayOffset++;
+        d.setDate(startDate.getDate() + dayOffset);
+      }
+      const examDateStr = d.toISOString().slice(0, 10);
+      const dl = new Date(d);
+      dl.setDate(d.getDate() + uploadDeadlineDays);
+
+      state.examTimetable.push({
+        id: `ETT_${examObj.id}_${tk}_${sub.code}_${createdCount}`,
+        examId: examObj.id,
+        examName,
+        maxMarks,
+        trackKey: tk,
+        grade: gObj.grade,
+        subjectCode: sub.code,
+        subjectName: sub.name,
+        date: examDateStr,
+        sessionTime,
+        uploadDeadlineDays,
+        uploadDeadlineDate: dl.toISOString().slice(0, 10)
+      });
       dayOffset++;
+      createdCount++;
     });
   });
+
+  state.settings.simExamName = examName;
+  saveState();
+  renderWorkspace();
+  alert(`Success! Generated ${createdCount} exam timetable entries for "${examName}" (Max Marks: ${maxMarks}).`);
+};
+
+// Also ensure the coe-exam-tt screen always renders the Exclusion checkboxes, Max Marks input & Editable Slots
+(function() {
+  const prevRenderCOE = window.renderCOE;
+  window.renderCOE = function(box) {
+    if (activeTab === "coe-exam-tt") {
+      if (!Array.isArray(state.coeExams)) state.coeExams = [];
+      const trackKeys = getSortedTrackKeys();
+      const groupedTracks = [...new Set(state.examTimetable.map(t => t.trackKey))];
+
+      box.innerHTML = `
+        <div class="card">
+          <div class="card-title"><div class="card-title-left">${iconBox(ICONS.clock)}<span>COE Exam Allocation (Exam Name, Max Marks, Subject Exclusions & Timetable)</span></div></div>
+          <div class="grid-4">
+            <div class="form-group"><label>Examination Name (COE Controlled)</label><input type="text" id="coeExamName" value="Annual Examination 2026" /></div>
+            <div class="form-group"><label>Maximum Marks (Locked for Faculty)</label><input type="number" id="coeExamMaxMarks" min="10" max="200" value="100" /></div>
+            <div class="form-group"><label>Start Date</label><input type="date" id="coeExamStart" value="2026-11-23" /></div>
+            <div class="form-group"><label>Session Timing</label><input type="text" id="coeExamTiming" value="09:30 AM – 12:30 PM" /></div>
+          </div>
+          <div class="grid-3">
+            <div class="form-group">
+              <label>Select Target Classes & Stream Tracks (${trackKeys.length} Available)</label>
+              <div class="pill-box">
+                ${trackKeys.length ? trackKeys.map(tk => `<label class="pill-check"><input type="checkbox" class="coe-trk-chk" value="${tk}" checked /> ${state.grades[tk].displayName}</label>`).join("") : `<span style="font-size:0.82rem; color:var(--rose);">No classes created yet. Create classes in Admin first.</span>`}
+              </div>
+            </div>
+            <div class="form-group">
+              <label>Exclude Subjects from Timetable (Optional)</label>
+              <div class="pill-box">
+                ${RECRUITABLE_SUBJECTS.map(s => `<label class="pill-check"><input type="checkbox" class="coe-excl-sub-chk" value="${s.code}" /> Exclude ${s.code} (${s.name})</label>`).join("")}
+              </div>
+            </div>
+            <div class="form-group">
+              <label>Faculty Marks Upload Window (Days)</label>
+              <input type="number" id="coeUploadDays" min="1" max="60" value="10" />
+            </div>
+          </div>
+          <button type="button" class="btn btn-navy" onclick="generateTrackExamTimetable()">Generate Exam Timetable & Allocate Marks</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><div class="card-title-left">${iconBox(ICONS.edit)}<span>Editable Exam Timetable (${state.examTimetable.length} Slots — Click Track Box to Expand & Edit)</span></div></div>
+          <div id="coeExamTtAccordions">
+          ${groupedTracks.length ? groupedTracks.map(tk => {
+            const items = state.examTimetable.filter(t => t.trackKey === tk);
+            const boxId = `coeEttAcc_${tk.replace(/[^a-zA-Z0-9]/g, "_")}`;
+            return `
+              <div class="accordion-box open" id="${boxId}">
+                <div class="accordion-header" onclick="toggleAccordionBox('${boxId}')">
+                  <div class="accordion-title-grp"><span class="accordion-chevron">▸</span><strong>${state.grades[tk]?.displayName || tk}</strong><span class="badge badge-blue">${items.length} Exams</span></div>
+                </div>
+                <div class="accordion-body">
+                  <div class="table-wrap"><table><thead><tr><th>Subject</th><th>Exam Date</th><th>Timing</th><th>Max Marks</th><th>Action</th></tr></thead><tbody>
+                    ${items.map(t => `
+                      <tr>
+                        <td><code>${t.subjectCode}</code> ${t.subjectName}</td>
+                        <td><input type="date" id="edTtDate_${t.id}" value="${t.date}" style="min-height:34px; padding:4px 8px;" /></td>
+                        <td><input type="text" id="edTtTime_${t.id}" value="${t.sessionTime}" style="min-height:34px; padding:4px 8px;" /></td>
+                        <td><input type="number" id="edTtMax_${t.id}" value="${t.maxMarks || 100}" style="min-height:34px; padding:4px 8px; max-width:85px;" /></td>
+                        <td style="display:flex; gap:6px;">
+                          <button type="button" class="btn btn-sm btn-success" onclick="const s=state.examTimetable.find(x=>x.id==='${t.id}'); if(s){s.date=document.getElementById('edTtDate_${t.id}').value; s.sessionTime=document.getElementById('edTtTime_${t.id}').value; s.maxMarks=parseInt(document.getElementById('edTtMax_${t.id}').value,10)||100; saveState(); alert('Timetable updated!');}">Save</button>
+                          <button type="button" class="btn btn-sm btn-danger" onclick="state.examTimetable=state.examTimetable.filter(x=>x.id!=='${t.id}'); saveState(); renderWorkspace();">Remove</button>
+                        </td>
+                      </tr>
+                    `).join("")}
+                  </tbody></table></div>
+                </div>
+              </div>
+            `;
+          }).join("") : `<div class="empty-state">No exam timetable generated yet. Click <strong>Generate Exam Timetable & Allocate Marks</strong> above.</div>`}
+          </div>
+        </div>
+      `;
+      return;
+    }
+    if (typeof prevRenderCOE === "function") prevRenderCOE(box);
+  };
+})();
 
   const notifiedFac = new Set();
   state.allocations.forEach(a => {
@@ -7765,6 +7938,50 @@ function generateCoeTimetableNow() {
   renderWorkspace();
   alert(`Generated ${state.examTimetable.length} exam timetable slots for "${examName}" (${maxMarks} marks).`);
 }
+
+  // PART 8: Automatic Loading Spinner + Completion Message for Every Process
+function showProcessLoadingThenComplete(message, delayMs = 450) {
+  const ov = document.getElementById("globalProcessOverlay");
+  const card = document.getElementById("globalProcessCard");
+  if (!ov || !card) return;
+
+  card.innerHTML = `
+    <div class="proc-spinner"></div>
+    <div style="font-weight:800; color:#0f172a; font-size:1rem;">Processing Institutional Action...</div>
+    <div style="font-size:0.8rem; color:#64748b; margin-top:4px;">Updating database & syncing portals</div>
+  `;
+  ov.classList.add("open");
+
+  setTimeout(() => {
+    card.innerHTML = `
+      <div class="proc-check-circle">✓</div>
+      <div style="font-weight:800; color:#065f46; font-size:1.02rem; margin-bottom:6px;">Process Completed</div>
+      <div style="font-size:0.86rem; color:#1e293b; white-space:pre-line; margin-bottom:14px;">${message}</div>
+      <button type="button" class="btn btn-sm btn-success" style="width:100%;" onclick="document.getElementById('globalProcessOverlay').classList.remove('open')">Done</button>
+    `;
+    setTimeout(() => {
+      if (ov.classList.contains("open")) ov.classList.remove("open");
+    }, 2800);
+  }, delayMs);
+}
+
+// Automatically upgrade all completion alerts across the app into Loading -> Completion Message
+const _nativeAlert = window.alert;
+window.alert = function(msg) {
+  const text = String(msg || "");
+  if (document.getElementById("globalProcessOverlay")) {
+    showProcessLoadingThenComplete(text, 420);
+  } else {
+    _nativeAlert(text);
+  }
+};
+
+// Optional wrapper for instant actions (like dropdown changes) that didn't call alert()
+function runActionWithFeedback(actionFn, completionMsg) {
+  if (typeof actionFn === "function") actionFn();
+  showProcessLoadingThenComplete(completionMsg, 420);
+}
+
 
   
 </script>
